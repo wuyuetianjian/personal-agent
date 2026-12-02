@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -181,28 +182,57 @@ func TestProjectLabelAllPublicationWritesRollbackAndNoReplay(t *testing.T) {
 	}
 }
 
+// openProjectLabelRuntime owns one runtime across fixture setup and explicit restart.
+func openProjectLabelRuntime(t *testing.T, parent string, o InteractionOptions) (*InteractionRuntime, *InteractionService, func()) {
+	t.Helper()
+	rt, err := OpenInteractionRuntime(t.Context(), parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s *InteractionService
+	close := sync.OnceFunc(func() {
+		if s != nil {
+			s.Close()
+		}
+		if err := rt.Close(); err != nil {
+			t.Errorf("close project-label runtime: %v", err)
+		}
+	})
+	t.Cleanup(close)
+	s, err = NewInteractionService(rt, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rt, s, close
+}
+
 func TestProjectLabelAdmissionRestartRetainsExactSnapshotWithoutResolution(t *testing.T) {
-	for _, mcp := range []bool{false, true} {
-		t.Run(fmt.Sprint(mcp), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		mcp        bool
+	}{
+		{"false", "default", false},
+		{"true", "default", true},
+		{"chat_only", "chat_only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			c := t.Context()
 			parent := t.TempDir()
 			marker := filepath.Join(t.TempDir(), "effect")
-			o := mcpAdmissionOptions(t, marker, false)
+			o := InteractionOptions{Token: "secret-token", Host: "127.0.0.1:7319", DefaultModel: "test", Resolve: func(context.Context, string) (ProviderSelection, error) { return testSelection(), nil }}
+			if tc.mode == "default" {
+				o.Workspace = t.TempDir()
+			}
+			if tc.mcp {
+				o = mcpAdmissionOptions(t, marker, false)
+			}
 			var resolves atomic.Int32
 			sel := testSelection()
 			sel.ToolsSupported = true
 			o.Resolve = func(context.Context, string) (ProviderSelection, error) { resolves.Add(1); return sel, nil }
-			rt, e := OpenInteractionRuntime(c, parent)
-			if e != nil {
-				t.Fatal(e)
-			}
-			s, e := NewInteractionService(rt, o)
-			if e != nil {
-				t.Fatal(e)
-			}
-			defer func() { s.Close(); rt.Close() }()
+			rt, s, close := openProjectLabelRuntime(t, parent, o)
 			labelProject(t, rt, "p", "Original")
-			input := fmt.Sprintf(`{"request_id":"lost-ack","mode":"default","mcp":%v,"catalog_project_id":"p"}`, mcp)
+			input := fmt.Sprintf(`{"request_id":"lost-ack","mode":%q,"mcp":%v,"catalog_project_id":"p"}`, tc.mode, tc.mcp)
 			committed := make(chan *httptest.ResponseRecorder, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				recorded := httptest.NewRecorder()
@@ -237,19 +267,11 @@ func TestProjectLabelAdmissionRestartRetainsExactSnapshotWithoutResolution(t *te
 			if resolves.Load() != 1 {
 				t.Fatal("multiple resolves during one admission", resolves.Load())
 			}
-			if _, e = rt.DB.SQL.Exec(`UPDATE projects SET name='after' WHERE id='p'; UPDATE project_catalog_lifecycle SET state='archived',revision=revision+1 WHERE project_id='p'`); e != nil {
+			if _, e := rt.DB.SQL.Exec(`UPDATE projects SET name='after' WHERE id='p'; UPDATE project_catalog_lifecycle SET state='archived',revision=revision+1 WHERE project_id='p'`); e != nil {
 				t.Fatal(e)
 			}
-			s.Close()
-			rt.Close()
-			rt, e = OpenInteractionRuntime(c, parent)
-			if e != nil {
-				t.Fatal(e)
-			}
-			s, e = NewInteractionService(rt, o)
-			if e != nil {
-				t.Fatal(e)
-			}
+			close()
+			rt, s, _ = openProjectLabelRuntime(t, parent, o)
 			for range 2 {
 				w = apiRequest(s, "POST", "/api/v1/sessions", input)
 				if w.Code != 201 || w.Body.String() != original {
@@ -263,7 +285,7 @@ func TestProjectLabelAdmissionRestartRetainsExactSnapshotWithoutResolution(t *te
 			if resolves.Load() != 1 {
 				t.Fatal("recovery called resolver", resolves.Load())
 			}
-			if mcp {
+			if tc.mcp {
 				data, _ := os.ReadFile(marker + ".launch")
 				if strings.Count(string(data), "\n") != 1 {
 					t.Fatal("recovery launched", string(data))
@@ -599,59 +621,55 @@ func TestSessionAdmissionInspectionBoundsAndAuthorization(t *testing.T) {
 }
 
 func TestLegacyPartialSessionMappingCannotAcquireLabelOrRelaunch(t *testing.T) {
-	for _, mcp := range []bool{false, true} {
-		t.Run(fmt.Sprint(mcp), func(t *testing.T) {
-			c := t.Context()
+	for _, tc := range []struct {
+		name, mode string
+		mcp        bool
+	}{
+		{"false", "default", false},
+		{"true", "default", true},
+		{"chat_only", "chat_only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			parent := t.TempDir()
 			marker := filepath.Join(t.TempDir(), "effect")
-			o := mcpAdmissionOptions(t, marker, false)
-			rt, e := OpenInteractionRuntime(c, parent)
-			if e != nil {
-				t.Fatal(e)
+			o := InteractionOptions{Token: "secret-token", Host: "127.0.0.1:7319", DefaultModel: "test", Resolve: func(context.Context, string) (ProviderSelection, error) { return testSelection(), nil }}
+			if tc.mode == "default" {
+				o.Workspace = t.TempDir()
 			}
-			s, e := NewInteractionService(rt, o)
-			if e != nil {
-				t.Fatal(e)
+			if tc.mcp {
+				o = mcpAdmissionOptions(t, marker, false)
 			}
-			defer func() { s.Close(); rt.Close() }()
-			input := fmt.Sprintf(`{"request_id":"legacy-partial","mode":"default","mcp":%v}`, mcp)
+			rt, s, close := openProjectLabelRuntime(t, parent, o)
+			input := fmt.Sprintf(`{"request_id":"legacy-partial","mode":%q,"mcp":%v}`, tc.mode, tc.mcp)
 			w := apiRequest(s, "POST", "/api/v1/sessions", input)
 			if w.Code != 201 {
 				t.Fatal(w.Code, w.Body.String())
 			}
 			// Reproduce a pre-ledger partial publication: immutable binding exists but
 			// no action acknowledgement or durable claim can justify setup replay.
-			if _, e = rt.DB.SQL.Exec(`DELETE FROM interaction_api_actions WHERE request_id='legacy-partial'; DELETE FROM interaction_mcp_admissions WHERE request_id='legacy-partial'`); e != nil {
+			if _, e := rt.DB.SQL.Exec(`DELETE FROM interaction_api_actions WHERE request_id='legacy-partial'; DELETE FROM interaction_mcp_admissions WHERE request_id='legacy-partial'`); e != nil {
 				t.Fatal(e)
 			}
-			s.Close()
-			rt.Close()
-			rt, e = OpenInteractionRuntime(c, parent)
-			if e != nil {
-				t.Fatal(e)
-			}
+			close()
 			o.Resolve = func(context.Context, string) (ProviderSelection, error) {
 				t.Error("replayed legacy partial setup")
 				return testSelection(), nil
 			}
-			s, e = NewInteractionService(rt, o)
-			if e != nil {
-				t.Fatal(e)
-			}
-			for _, body := range []string{input, `{"request_id":"legacy-partial","mode":"default","catalog_project_id":"anything"}`} {
+			rt, s, _ = openProjectLabelRuntime(t, parent, o)
+			for _, body := range []string{input, fmt.Sprintf(`{"request_id":"legacy-partial","mode":%q,"catalog_project_id":"anything"}`, tc.mode)} {
 				w = apiRequest(s, "POST", "/api/v1/sessions", body)
 				if w.Code != 409 {
 					t.Fatal(w.Code, w.Body.String())
 				}
 			}
 			var n int
-			if e = rt.DB.SQL.QueryRow(`SELECT count(*) FROM interaction_sessions`).Scan(&n); e != nil || n != 1 {
+			if e := rt.DB.SQL.QueryRow(`SELECT count(*) FROM interaction_sessions`).Scan(&n); e != nil || n != 1 {
 				t.Fatal(n, e)
 			}
-			if e = rt.DB.SQL.QueryRow(`SELECT count(*) FROM interaction_session_project_labels`).Scan(&n); e != nil || n != 0 {
+			if e := rt.DB.SQL.QueryRow(`SELECT count(*) FROM interaction_session_project_labels`).Scan(&n); e != nil || n != 0 {
 				t.Fatal("adopted legacy session", n, e)
 			}
-			if mcp {
+			if tc.mcp {
 				data, _ := os.ReadFile(marker + ".launch")
 				if strings.Count(string(data), "\n") != 1 {
 					t.Fatal("restarted legacy process", string(data))
