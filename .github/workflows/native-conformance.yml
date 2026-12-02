@@ -2,7 +2,7 @@ name: Native conformance (capabilities disabled)
 
 on:
   push:
-    branches: [test/rebuild-20261110]
+    branches: [test/rebuild-20261110, test/main-integration-20261202]
   workflow_dispatch:
 
 # No secrets, write token, deployments, releases, or privileged host changes.

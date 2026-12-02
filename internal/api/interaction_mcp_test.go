@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -163,20 +164,33 @@ func TestMCPAdmissionFailuresNeverRelaunch(t *testing.T) {
 			parent := t.TempDir()
 			marker := filepath.Join(t.TempDir(), "effect")
 			o := mcpAdmissionOptions(t, marker, false)
-			rt, e := OpenInteractionRuntime(ctx, parent)
-			if e != nil {
-				t.Fatal(e)
+			open := func() (*InteractionRuntime, *InteractionService, func()) {
+				rt, err := OpenInteractionRuntime(ctx, parent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var s *InteractionService
+				close := sync.OnceFunc(func() {
+					if s != nil {
+						s.Close()
+					}
+					if err := rt.Close(); err != nil {
+						t.Errorf("close interaction runtime: %v", err)
+					}
+				})
+				t.Cleanup(close)
+				s, err = NewInteractionService(rt, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rt, s, close
 			}
-			s, e := NewInteractionService(rt, o)
-			if e != nil {
-				t.Fatal(e)
-			}
-			defer func() { s.Close(); rt.Close() }()
+			rt, s, close := open()
 			target := table
 			if table == "state_write_failure" {
 				target = "interaction_workspaces"
 			}
-			_, e = rt.DB.SQL.Exec("CREATE TRIGGER fail_admission BEFORE INSERT ON " + target + " BEGIN SELECT RAISE(FAIL,'owned failure'); END")
+			_, e := rt.DB.SQL.Exec("CREATE TRIGGER fail_admission BEFORE INSERT ON " + target + " BEGIN SELECT RAISE(FAIL,'owned failure'); END")
 			if table == "state_write_failure" {
 				if _, err := rt.DB.SQL.Exec("CREATE TRIGGER fail_state BEFORE UPDATE ON interaction_mcp_admissions BEGIN SELECT RAISE(FAIL,'owned state failure'); END"); err != nil {
 					t.Fatal(err)
@@ -202,16 +216,8 @@ func TestMCPAdmissionFailuresNeverRelaunch(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					s.Close()
-					rt.Close()
-					rt, e = OpenInteractionRuntime(ctx, parent)
-					if e != nil {
-						t.Fatal(e)
-					}
-					s, e = NewInteractionService(rt, o)
-					if e != nil {
-						t.Fatal(e)
-					}
+					close()
+					rt, s, close = open()
 				}
 				for _, input := range []string{body, `{"request_id":"retry-start","mode":"plan","mcp":true}`, `{"request_id":"retry-start","mode":"chat_only"}`} {
 					reply := apiRequest(s, "POST", "/api/v1/sessions", input)

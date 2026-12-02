@@ -455,10 +455,21 @@ func TestKnowledgeDurableRecoveryAfterRealCloseReopen(t *testing.T) {
 	c := t.Context()
 	path := filepath.Join(t.TempDir(), "knowledge.db")
 	root := t.TempDir()
-	db, e := storage.OpenSQLite(c, path)
-	if e != nil {
-		t.Fatal(e)
+	open := func() (*storage.DB, func() error) {
+		db, err := storage.OpenSQLite(c, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		close := sync.OnceValue(db.Close)
+		t.Cleanup(func() {
+			if err := close(); err != nil {
+				t.Errorf("close knowledge database: %v", err)
+			}
+		})
+		return db, close
 	}
+	db, close := open()
+	var e error
 	if e = storage.Migrate(c, db.SQL); e != nil {
 		t.Fatal(e)
 	}
@@ -476,16 +487,13 @@ func TestKnowledgeDurableRecoveryAfterRealCloseReopen(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = db.Close(); e != nil {
+	if e = close(); e != nil {
 		t.Fatal(e)
 	}
 	if e = storage.ValidateSQLiteFile(c, path); e != nil {
 		t.Fatal(e)
 	}
-	db, e = storage.OpenSQLite(c, path)
-	if e != nil {
-		t.Fatal(e)
-	}
+	db, close = open()
 	if e = storage.Migrate(c, db.SQL); e != nil {
 		t.Fatal(e)
 	}
@@ -497,17 +505,13 @@ func TestKnowledgeDurableRecoveryAfterRealCloseReopen(t *testing.T) {
 		t.Fatal(results, e)
 	}
 	out := knowledgeConfirm(t, s, p, "lost-ack-decision")
-	if e = db.Close(); e != nil {
+	if e = close(); e != nil {
 		t.Fatal(e)
 	}
 	if e = storage.ValidateSQLiteFile(c, path); e != nil {
 		t.Fatal(e)
 	}
-	db, e = storage.OpenSQLite(c, path)
-	if e != nil {
-		t.Fatal(e)
-	}
-	t.Cleanup(func() { db.Close() })
+	db, _ = open()
 	s = NewStore(db.SQL)
 	for _, request := range []string{"pending", "lost-ack-decision"} {
 		if got, e := s.KnowledgeOperation(c, "s", request); e != nil || got != out {
